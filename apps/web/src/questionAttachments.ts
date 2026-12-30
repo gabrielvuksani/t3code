@@ -14,10 +14,15 @@ import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contrac
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
 import type { ThreadContextRecord } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { UserInputAttachments } from "@t3tools/contracts/providerPolicy";
+import { msg } from "gt-react";
 import { create } from "zustand";
+import { composerDraftContentChanged } from "./components/chat/composerSend.logic";
+import { notifyIfDraftWorkPending } from "./components/chat/pendingDraftWork";
 import { movePendingKeys, pendingKeyOwners } from "./components/chat/pendingKeys";
 import {
   type ComposerThreadTarget,
+  composerFileNeedsReattach,
   composerTargetKey,
   DraftId,
   questionAttachmentDraftEnvironmentPrefix,
@@ -30,9 +35,19 @@ import {
   movePreparingComposerImagesToThread,
 } from "./components/chat/preparingComposerImages";
 import { restoreDraftAttachments } from "./components/chat/restoreDraftAttachments";
-import { releaseDraftAttachments } from "./lib/attachmentUploadQueue";
+import type { MessageResolver } from "./i18n/messages";
 import {
+  getUploadedAttachments,
+  readAttachmentUpload,
+  refreshExpiredAttachmentUploads,
+  releaseDraftAttachments,
+  retryAttachmentUpload,
+  startAttachmentUpload,
+} from "./lib/attachmentUploadQueue";
+import {
+  answerContextRecords,
   carryDisplacedCustomAnswerIntoPrompt,
+  projectPendingUserInputAnswer,
   threadContextsReferencedByAnswer,
 } from "./pendingUserInput";
 import { hasActiveVoiceInputMatching } from "./speech/voiceInputSession";
@@ -359,6 +374,99 @@ export function setQuestionAttachmentsAside(
   // Downloads in flight hold this slot too; ending it keeps them off the question.
   endQuestionAttachmentPreparation(key);
   return [...moveDraftAttachments(key, target), ...preparingIds];
+}
+
+/**
+ * The answers as they are sent, with chips written out and each question's uploaded files.
+ * Null when they cannot go yet; `onError` gets the reason, unless a toast already gave it.
+ */
+export async function prepareUserInputResponse(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly requestId: string;
+  readonly questions: ReadonlyArray<{ readonly id: string }>;
+  readonly answers: Record<string, unknown>;
+  readonly threadDraftTarget: ComposerThreadTarget;
+  readonly onError: (message: string) => void;
+  readonly m: MessageResolver;
+}) {
+  const { environmentId, threadId, requestId, answers, onError, m } = input;
+  const answerDraftKey = userInputDraftKey(environmentId, threadId, requestId);
+  const answerDraftBeforePreparation = usePendingUserInputAnswers.getState()[answerDraftKey];
+  const attachmentsByQuestionId = new Map<string, UserInputAttachments[string]>();
+  const providerAnswers = { ...answers };
+  const threadDraft = useComposerDraftStore.getState().getComposerDraft(input.threadDraftTarget);
+  const questionDrafts = input.questions.map((question) => {
+    const target = questionAttachmentDraftId(environmentId, threadId, requestId, question.id);
+    const draft = useComposerDraftStore.getState().getComposerDraft(target);
+    return { question, target, draft };
+  });
+  // Only an open composer starts uploads, and the captain's card sends without one.
+  for (const { target, draft } of questionDrafts) {
+    for (const image of [...(draft?.images ?? []), ...(draft?.files ?? [])]) {
+      const failed = readAttachmentUpload(image.id)?.status === "failed";
+      const upload = failed ? retryAttachmentUpload : startAttachmentUpload;
+      upload({ environmentId, image, draftTarget: target });
+    }
+  }
+  for (const { question, target, draft } of questionDrafts) {
+    if ((useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0) return null;
+    // A skipped optional question has no entry and must not gain an undefined one.
+    if (Object.hasOwn(answers, question.id)) {
+      providerAnswers[question.id] = projectPendingUserInputAnswer(
+        answers[question.id],
+        answerContextRecords(draft, threadDraft),
+      );
+    }
+    const attachments = draft ? [...draft.images, ...draft.files] : [];
+    if (attachments.length === 0) continue;
+    await refreshExpiredAttachmentUploads({
+      environmentId,
+      images: attachments,
+      draftTarget: target,
+    });
+    const current = useComposerDraftStore.getState().getComposerDraft(target);
+    if (composerDraftContentChanged(draft, current)) {
+      onError(m(msg("Answer changed while preparing attachments. Review it and send again.")));
+      return null;
+    }
+    const uploaded = getUploadedAttachments({ environmentId, images: attachments });
+    if (!uploaded) {
+      const interrupted = current?.files.filter(composerFileNeedsReattach).length ?? 0;
+      onError(
+        m(
+          interrupted === 0
+            ? msg("Wait for attachments to finish uploading, or remove failed uploads.")
+            : interrupted === 1
+              ? msg("Attach the interrupted file again or remove it")
+              : msg("Attach the interrupted files again or remove them"),
+        ),
+      );
+      return null;
+    }
+    attachmentsByQuestionId.set(question.id, uploaded as UserInputAttachments[string]);
+  }
+  if (
+    usePendingUserInputAnswers.getState()[answerDraftKey] !== answerDraftBeforePreparation ||
+    questionDrafts.some(
+      ({ target, draft }) =>
+        (useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0 ||
+        composerDraftContentChanged(
+          draft,
+          useComposerDraftStore.getState().getComposerDraft(target),
+        ),
+    )
+  ) {
+    onError(m(msg("Answer changed while preparing attachments. Review it and send again.")));
+    return null;
+  }
+  if (questionDrafts.some(({ target }) => notifyIfDraftWorkPending(target, m))) return null;
+  return {
+    answers: providerAnswers,
+    ...(attachmentsByQuestionId.size > 0
+      ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
+      : {}),
+  };
 }
 
 /** Clears the thread's question attachment drafts for every request outside `pendingRequestIds`. */

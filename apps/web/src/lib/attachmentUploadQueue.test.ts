@@ -1,4 +1,5 @@
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { mSource } from "gt-react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -85,6 +86,10 @@ vi.mock("../state/session", () => ({
   readPreparedConnection: mocks.readPreparedConnection,
 }));
 
+// Question drafts import these, and both load app state the mocks above leave out.
+vi.mock("../components/ui/toast", () => ({ toastManager: { add: vi.fn() } }));
+vi.mock("../speech/voiceInputSession", () => ({ hasActiveVoiceInputMatching: () => false }));
+
 vi.mock("./voiceRecordingStore", () => ({
   forgetVoiceRecording: vi.fn(),
   readVoiceRecording: mocks.readVoiceRecording,
@@ -101,6 +106,7 @@ import {
   startAttachmentUpload,
   useAttachmentUploadStore,
 } from "./attachmentUploadQueue";
+import { prepareUserInputResponse, questionAttachmentDraftId } from "../questionAttachments";
 
 type ProgressListener = (event: {
   readonly lengthComputable: boolean;
@@ -370,6 +376,50 @@ describe("attachmentUploadQueue", () => {
       ]);
     } finally {
       useComposerDraftStore.getState().clearComposerContent(draftId);
+    }
+  });
+
+  it("sends every question's files, starting a missing upload and retrying a failed one", async () => {
+    const answer = {
+      environmentId: firstEnvironment,
+      threadId: ThreadId.make("answered-thread"),
+      requestId: "request",
+    };
+    const draftFor = (questionId: string) =>
+      questionAttachmentDraftId(answer.environmentId, answer.threadId, "request", questionId);
+    const draftStore = useComposerDraftStore.getState();
+    const photo = makeImage("photo");
+    draftStore.addImages(draftFor("logo"), [photo]);
+    draftStore.addFiles(draftFor("color"), [makeFile("brief")]);
+    try {
+      startAttachmentUpload({ environmentId: firstEnvironment, image: photo });
+      await Promise.resolve();
+      const failing = awaitAttachmentUploads([photo.id]);
+      TestXmlHttpRequest.requests[0]!.complete(500);
+      await failing;
+
+      const sending = prepareUserInputResponse({
+        ...answer,
+        questions: [{ id: "logo" }, { id: "color" }],
+        answers: { logo: "Like this one", color: "Orange" },
+        threadDraftTarget: answer,
+        onError: expect.unreachable,
+        m: mSource,
+      });
+      await vi.waitFor(() => expect(TestXmlHttpRequest.requests).toHaveLength(3));
+      for (const upload of TestXmlHttpRequest.requests.slice(1)) upload.complete();
+
+      expect(await sending).toEqual({
+        answers: { logo: "Like this one", color: "Orange" },
+        attachmentsByQuestionId: {
+          logo: [expect.objectContaining({ id: "pending-environment-1-photo.png" })],
+          color: [expect.objectContaining({ id: "pending-environment-1-brief.pdf" })],
+        },
+      });
+      // The server can still refuse the answer, so the draft keeps its files.
+      expect(draftStore.getComposerDraft(draftFor("logo"))?.images).toHaveLength(1);
+    } finally {
+      for (const id of ["logo", "color"]) draftStore.clearComposerContent(draftFor(id));
     }
   });
 

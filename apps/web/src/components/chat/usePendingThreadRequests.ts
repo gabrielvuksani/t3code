@@ -6,10 +6,7 @@ import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type {
-  ProviderApprovalDecision,
-  UserInputAttachments,
-} from "@t3tools/contracts/providerPolicy";
+import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
 import {
   type PendingThreadRequests,
   questionAnswerModel,
@@ -28,12 +25,7 @@ import {
   useComposerDraftStore,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
-import {
-  getUploadedAttachments,
-  refreshExpiredAttachmentUploads,
-  useAttachmentUploadStore,
-} from "../../lib/attachmentUploadQueue";
-import { composerDraftContentChanged } from "./composerSend.logic";
+import { useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
 import {
   buildPendingUserInputAnswers,
   setPendingUserInputCustomAnswer,
@@ -44,14 +36,13 @@ import {
   carryDisplacedCustomAnswerIntoPrompt,
   withdrawDisplacedCustomAnswerFromPrompt,
   derivePendingUserInputProgress,
-  answerContextRecords,
-  projectPendingUserInputAnswer,
   threadContextsReferencedByAnswer,
 } from "../../pendingUserInput";
 import {
   changeQuestionAttachmentPreparation,
   hasActiveVoiceInputForQuestionRequest,
   moveDraftAttachments,
+  prepareUserInputResponse,
   questionAttachmentDraftId,
   setQuestionAttachmentsAside,
   usePendingUserInputAnswers,
@@ -83,6 +74,8 @@ interface PendingUserInputDraftScope {
   readonly activeThreadId: ThreadId | null;
   readonly activePendingUserInput: PendingUserInput | null;
   readonly supportsQuestionAttachments: boolean;
+  /** Sending waits for the uploads itself, so an unfinished one does not hold the answer back. */
+  readonly uploadsOnSend?: boolean;
 }
 
 function pendingUserInputDraftKeys(scope: PendingUserInputDraftScope) {
@@ -169,7 +162,7 @@ function deriveActivePendingDraft(
                 attachmentsBlocked:
                   (attachments.length > 0 && !supportsQuestionAttachments) ||
                   (questionPreparations[key] ?? 0) > 0 ||
-                  questionUploadsBlocked[key] === true,
+                  (!scope.uploadsOnSend && questionUploadsBlocked[key] === true),
               },
             ];
           }),
@@ -224,7 +217,7 @@ export function usePendingUserInputDraft(scope: PendingUserInputDraftScope) {
 }
 
 // Request callbacks read drafts when called, so the chat view never subscribes to them.
-function readPendingUserInputDraft(scope: PendingUserInputDraftScope) {
+export function readPendingUserInputDraft(scope: PendingUserInputDraftScope) {
   const { requestKey, questionKeys: keys } = pendingUserInputDraftKeys(scope);
   const questionComposerDrafts = selectQuestionComposerDrafts(keys)(
     useComposerDraftStore.getState(),
@@ -425,93 +418,30 @@ export function usePendingThreadRequests(input: {
     const responseKey = JSON.stringify([environmentId, activeThreadId, requestId]);
     if (userInputResponsesInFlight.current.has(responseKey)) return;
     userInputResponsesInFlight.current.add(responseKey);
-    const answerDraftKey = userInputDraftKey(environmentId, activeThreadId, requestId);
-    const answerDraftBeforePreparation = usePendingUserInputAnswers.getState()[answerDraftKey];
     setRespondingUserInputRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],
     );
     const prepareAndRespond = async () => {
-      const attachmentsByQuestionId = new Map<string, UserInputAttachments[string]>();
-      const providerAnswers = { ...answers };
-      const threadDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
       const pick =
         typeof composerDraftTarget === "string" ? undefined : pickedModel(composerDraftTarget);
-      const questionDrafts = pendingInput.questions.map((question) => {
-        const target = questionAttachmentDraftId(
-          environmentId,
-          activeThreadId,
-          requestId,
-          question.id,
-        );
-        const draft = useComposerDraftStore.getState().getComposerDraft(target);
-        return { question, target, draft };
+      const prepared = await prepareUserInputResponse({
+        environmentId,
+        threadId: activeThreadId,
+        requestId,
+        questions: pendingInput.questions,
+        answers,
+        threadDraftTarget: composerDraftTarget,
+        onError: (message) => setThreadError(activeThreadId, message),
+        m,
       });
-      for (const { question, target, draft } of questionDrafts) {
-        if ((useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0) return;
-        // A skipped optional question has no entry and must not gain an undefined one.
-        if (Object.hasOwn(answers, question.id)) {
-          providerAnswers[question.id] = projectPendingUserInputAnswer(
-            answers[question.id],
-            answerContextRecords(draft, threadDraft),
-          );
-        }
-        const attachments = draft ? [...draft.images, ...draft.files] : [];
-        if (attachments.length === 0) continue;
-        await refreshExpiredAttachmentUploads({
-          environmentId,
-          images: attachments,
-          draftTarget: target,
-        });
-        if (
-          composerDraftContentChanged(
-            draft,
-            useComposerDraftStore.getState().getComposerDraft(target),
-          )
-        ) {
-          setThreadError(
-            activeThreadId,
-            m(msg("Answer changed while preparing attachments. Review it and send again.")),
-          );
-          return;
-        }
-        const uploaded = getUploadedAttachments({ environmentId, images: attachments });
-        if (!uploaded) {
-          setThreadError(
-            activeThreadId,
-            m(msg("Wait for attachments to finish uploading, or remove failed uploads.")),
-          );
-          return;
-        }
-        attachmentsByQuestionId.set(question.id, uploaded as UserInputAttachments[string]);
-      }
-      if (
-        usePendingUserInputAnswers.getState()[answerDraftKey] !== answerDraftBeforePreparation ||
-        questionDrafts.some(
-          ({ target, draft }) =>
-            (useQuestionAttachmentPreparation.getState().counts[target] ?? 0) > 0 ||
-            composerDraftContentChanged(
-              draft,
-              useComposerDraftStore.getState().getComposerDraft(target),
-            ),
-        )
-      ) {
-        setThreadError(
-          activeThreadId,
-          m(msg("Answer changed while preparing attachments. Review it and send again.")),
-        );
-        return;
-      }
-      if (questionDrafts.some(({ target }) => notifyIfDraftWorkPending(target, m))) return;
+      if (prepared === null) return;
       const result = await respondToThreadUserInput({
         environmentId,
         input: {
           threadId: activeThreadId,
           requestId,
-          answers: providerAnswers,
+          ...prepared,
           ...questionAnswerModel(pendingInput, serverProjection?.thread.modelSelection, pick),
-          ...(attachmentsByQuestionId.size > 0
-            ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
-            : {}),
         },
       });
       if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {

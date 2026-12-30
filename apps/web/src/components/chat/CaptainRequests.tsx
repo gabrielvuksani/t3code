@@ -8,7 +8,6 @@ import {
   pickCaptainRequest,
 } from "@t3tools/client-runtime/state/captain";
 import {
-  buildPendingUserInputAnswers,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
@@ -19,22 +18,28 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   questionAnswerModel,
-  seedUserInputDraftAnswers,
   userInputDraftKey,
   displacedCustomAnswer,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, XIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  PaperclipIcon,
+  XIcon,
+} from "lucide-react";
 import { use, useState, type FormEvent, type ReactNode } from "react";
+import { create } from "zustand";
 
-import { useComposerDraftStore } from "~/composerDraftStore";
+import { useComposerDraftStore, useComposerThreadDraft } from "~/composerDraftStore";
+import { carryDisplacedCustomAnswerIntoPrompt } from "~/pendingUserInput";
 import {
-  carryDisplacedCustomAnswerIntoPrompt,
-  derivePendingUserInputProgress,
-} from "~/pendingUserInput";
-import {
+  prepareUserInputResponse,
+  questionAttachmentDraftId,
+  setQuestionAttachmentsAside,
   usePendingUserInputAnswers,
   usePendingUserInputQuestionIndex,
 } from "~/questionAttachments";
@@ -51,14 +56,21 @@ import { Button, InlineButton } from "../ui/button";
 import { Input } from "../ui/input";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { ChildApprovalBody } from "./ChildThreadApprovals";
+import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 import { ComposerPendingUserInputPanel } from "./ComposerPendingUserInputPanel";
 import { LinkRequestCard } from "./LinkRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
-import { pickedModel } from "./usePendingThreadRequests";
+import {
+  pickedModel,
+  readPendingUserInputDraft,
+  usePendingUserInputDraft,
+} from "./usePendingThreadRequests";
 
 // The card's own header has the dismiss button.
 const NO_DISMISS = () => {};
-const NO_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
+const IDLE = { responding: false, error: null as string | null };
+/** Each question's last send, which goes on while the card is folded or shows another request. */
+const useSends = create<Record<string, typeof IDLE>>(() => ({}));
 
 type QuestionRequest = Extract<CaptainRequest, { readonly kind: "question" }>;
 
@@ -84,26 +96,60 @@ function QuestionBody({
   const m = useMessages();
   const { thread, question: pending } = request;
   const { environmentId, id: threadId } = thread;
+  const threadRef = scopeThreadRef(environmentId, threadId);
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const stale = pending.responseCapability === "not_resumable";
   const canRespond = canOperate && !stale;
   const respond = useAtomCommand(threadEnvironment.respondToUserInput, { reportFailure: false });
-  const [responding, setResponding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const draftKey = userInputDraftKey(environmentId, threadId, pending.requestId);
-  const stored = usePendingUserInputAnswers((state) => state[draftKey] ?? NO_ANSWERS);
-  const index = usePendingUserInputQuestionIndex((state) => state[draftKey] ?? 0);
-  const answers = seedUserInputDraftAnswers(pending.questions, stored);
-  const progress = derivePendingUserInputProgress(pending.questions, answers, index);
+  const { responding, error } = useSends((state) => state[draftKey] ?? IDLE);
+  const setSend = (next: Partial<typeof IDLE>) =>
+    useSends.setState((state) => ({ [draftKey]: { ...IDLE, ...state[draftKey], ...next } }));
+  const setError = (message: string | null) => setSend({ error: message });
+  const draftScope = {
+    environmentId,
+    activeThreadId: threadId,
+    activePendingUserInput: pending,
+    supportsQuestionAttachments: true,
+    uploadsOnSend: true,
+  };
+  const draft = usePendingUserInputDraft(draftScope);
+  const answers = draft.activePendingDraftAnswers;
+  const progress = draft.activePendingProgress!;
   const active = progress.activeQuestion;
+  const questionDraft = useComposerThreadDraft(
+    questionAttachmentDraftId(environmentId, threadId, pending.requestId, active?.id ?? ""),
+  );
+  const hasAttachments = questionDraft.images.length + questionDraft.files.length > 0;
 
-  const send = async (input: Parameters<typeof respond>[0]) => {
-    if (responding || !canRespond) return;
-    setResponding(true);
-    setError(null);
-    const result = await respond(input);
-    setResponding(false);
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+  const send = async (resolved: Record<string, unknown>) => {
+    if (useSends.getState()[draftKey]?.responding || !canRespond) return;
+    setSend({ responding: true, error: null });
+    const pick = pickedModel(threadRef);
+    const prepareAndRespond = async () => {
+      const prepared = await prepareUserInputResponse({
+        environmentId,
+        threadId,
+        requestId: pending.requestId,
+        questions: pending.questions,
+        answers: resolved,
+        threadDraftTarget: threadRef,
+        onError: setError,
+        m,
+      });
+      if (prepared === null) return null;
+      return respond({
+        environmentId,
+        input: {
+          threadId,
+          requestId: pending.requestId,
+          ...prepared,
+          ...questionAnswerModel(pending, thread.modelSelection, pick),
+        },
+      });
+    };
+    const result = await prepareAndRespond().finally(() => setSend({ responding: false }));
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       setError(
         thrownErrorMessage(squashAtomCommandFailure(result), m) ??
           m(msg("Failed to submit user input.")),
@@ -111,33 +157,14 @@ function QuestionBody({
     }
   };
   const advance = () => {
-    const current = {
-      ...seedUserInputDraftAnswers(
-        pending.questions,
-        usePendingUserInputAnswers.getState()[draftKey] ?? NO_ANSWERS,
-      ),
-    };
-    const now = derivePendingUserInputProgress(pending.questions, current, index);
-    if (!now.canAdvance) return;
+    const { activePendingProgress: now, activePendingResolvedAnswers: resolved } =
+      readPendingUserInputDraft(draftScope);
+    if (!now?.canAdvance) return;
     if (!now.isLastQuestion) {
-      usePendingUserInputQuestionIndex.setState({ [draftKey]: index + 1 });
+      usePendingUserInputQuestionIndex.setState({ [draftKey]: now.questionIndex + 1 });
       return;
     }
-    const resolved = buildPendingUserInputAnswers(pending.questions, current);
-    if (resolved === null) return;
-    void send({
-      environmentId,
-      input: {
-        threadId,
-        requestId: pending.requestId,
-        answers: resolved,
-        ...questionAnswerModel(
-          pending,
-          thread.modelSelection,
-          pickedModel(scopeThreadRef(environmentId, threadId)),
-        ),
-      },
-    });
+    if (resolved !== null) void send(resolved);
   };
   const update = (questionId: string, answer: PendingUserInputDraftAnswer) =>
     usePendingUserInputAnswers.setState((state) => ({
@@ -153,14 +180,22 @@ function QuestionBody({
       <ComposerPendingUserInputPanel
         pendingUserInputs={derivePendingUserInputs([pending])}
         cwd={thread.worktreePath ?? undefined}
-        threadRef={scopeThreadRef(environmentId, threadId)}
+        threadRef={threadRef}
         disabled={!canRespond}
         respondingRequestIds={responding ? [pending.requestId] : []}
         answers={answers}
-        questionIndex={index}
+        questionIndex={progress.questionIndex}
         onToggleOption={(questionId, optionValue) => {
           const question = pending.questions.find((entry) => entry.id === questionId);
           if (question === undefined) return false;
+          // The option replaces the files too. Without room for them it is not taken.
+          const setAside = setQuestionAttachmentsAside(
+            questionAttachmentDraftId(environmentId, threadId, pending.requestId, questionId),
+            threadRef,
+            threadRef,
+          );
+          setError(setAside === null ? m(msg("The attachment limit has been reached.")) : null);
+          if (setAside === null) return false;
           const answer = togglePendingUserInputOptionSelection(
             question,
             answers[questionId],
@@ -170,12 +205,11 @@ function QuestionBody({
           update(questionId, answer);
           if (displaced !== "") {
             // The user's own words wait in the thread's composer, as in the thread itself.
-            const target = scopeThreadRef(environmentId, threadId);
             const store = useComposerDraftStore.getState();
             store.setPrompt(
-              target,
+              threadRef,
               carryDisplacedCustomAnswerIntoPrompt(
-                store.getComposerDraft(target)?.prompt ?? "",
+                store.getComposerDraft(threadRef)?.prompt ?? "",
                 displaced,
               ),
             );
@@ -186,6 +220,35 @@ function QuestionBody({
         onDismiss={NO_DISMISS}
         showHeader={false}
       />
+      {hasAttachments ? (
+        <ul
+          role="list"
+          aria-label={gt`Attached files`}
+          className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1 text-xs text-muted-foreground"
+        >
+          {questionDraft.images.map(({ id, name, file }) => (
+            <li
+              key={id}
+              className="size-12 overflow-hidden rounded-md border border-border/70 bg-muted/60"
+            >
+              <ComposerImageThumbnail
+                file={file}
+                alt={name}
+                className="size-full object-cover"
+                fallback={<span className="line-clamp-3 p-1 text-3xs break-all">{name}</span>}
+              />
+            </li>
+          ))}
+          {questionDraft.files.map(({ id, name }) => (
+            <li key={id} className="flex max-w-full min-w-0 items-center gap-1.5">
+              <PaperclipIcon aria-hidden className="size-3.5 shrink-0" />
+              <span dir="auto" className="truncate">
+                {name}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
       {active === null || active === undefined ? null : (
         <form className="flex items-center gap-2 px-4 pt-1 pb-3" onSubmit={submitCustom}>
           {active.allowCustomAnswer === false ? (
@@ -212,6 +275,7 @@ function QuestionBody({
           {/* One click on a single choice already answers; the rest need a way to say they are done. */}
           {active.multiSelect ||
           progress.customAnswer.trim() !== "" ||
+          hasAttachments ||
           active.options.length === 0 ? (
             <Button
               type="submit"
